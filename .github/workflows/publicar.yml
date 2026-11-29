@@ -1,0 +1,70 @@
+name: DermaPura | build, teste e publicação
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: dermapura-producao
+  cancel-in-progress: false
+
+jobs:
+  integrar:
+    name: Construir e testar a imagem
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Obter arquivos do commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Construir com o Dockerfile
+        run: docker build --pull --file Dockerfile --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "dermapura-web:$GITHUB_SHA" .
+      - name: Testar Nginx, HTTP e conteúdo da página
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm "dermapura-web:$GITHUB_SHA" nginx -t
+          docker run -d --name teste -p 127.0.0.1:8080:80 "dermapura-web:$GITHUB_SHA"
+          trap 'docker rm -f teste >/dev/null' EXIT
+          curl -fsS --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:8080/ -o "$RUNNER_TEMP/servido.html"
+          cmp index.html "$RUNNER_TEMP/servido.html"
+          grep -Fq 'DermaPura Cosméticos' index.html
+          grep -Fq 'id="host">web-srv-01<' index.html
+          grep -Fq 'id="up"' index.html
+          sha256sum index.html
+      - name: Empacotar a imagem aprovada
+        run: |
+          mkdir entrega
+          docker save "dermapura-web:$GITHUB_SHA" | gzip -1 > entrega/imagem.tar.gz
+          sha256sum index.html | cut -d ' ' -f 1 > entrega/html.sha256
+          cd entrega && sha256sum imagem.tar.gz > imagem.sha256
+      - name: Transferir a imagem para o job de implantação
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: dermapura-${{ github.sha }}
+          path: entrega/
+          retention-days: 1
+
+  publicar:
+    name: Publicar na EC2 DermaPura
+    needs: integrar
+    if: github.ref == 'refs/heads/main' && github.repository == 'maschettez/dermapura-devops'
+    runs-on: [self-hosted, linux, x64, dermapura-devops]
+    timeout-minutes: 10
+    steps:
+      - name: Obter o script de implantação do mesmo commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Baixar imagem já testada
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: dermapura-${{ github.sha }}
+          path: entrega
+      - name: Verificar a instância, publicar e conferir o conteúdo na porta 80
+        run: bash ops/publicar.sh
+      - name: Limpar cópia de transferência
+        if: always()
+        run: rm -f entrega/imagem.tar.gz entrega/imagem.sha256 entrega/html.sha256
